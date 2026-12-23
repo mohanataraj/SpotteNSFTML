@@ -1,0 +1,32 @@
+cat > .gitignore <<'EOF'
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Model checkpoints and exports
+*.safetensors
+*.pte
+*.pt
+*.pth
+*.onnx
+
+# Datasets and downloaded assets
+datasets/
+downloads/
+*.zip
+*.tar
+*.tar.gz
+
+# Runtime and generated reports
+*.log
+*.tmp
+.DS_Store
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+spotte_env.sh
+EOF
