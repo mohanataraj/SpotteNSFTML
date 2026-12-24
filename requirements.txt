@@ -1,0 +1,15 @@
+# Core PyTorch and ExecuTorch stack
+torch==2.15.0
+torchvision==0.29.2
+torchao==0.18.0
+executorch==1.6.0
+
+# MobileNetV4 training and model artifacts
+timm
+safetensors
+
+# Data processing and evaluation
+numpy
+Pillow
+scikit-learn
+huggingface_hub

@@ -1,213 +1,487 @@
 # Spotte MobileNetV4 — Training, Export & Evaluation
 
-This guide covers the complete workflow for training and evaluating a Spotte binary SFW/NSFW image classifier.
+This repository contains the self-contained Spotte binary SFW/NSFW MobileNetV4 training and deployment pipeline.
 
-The workflow supports:
+It supports:
 
-1. Initial environment setup.
-2. Preparing a binary dataset.
-3. Building a new dataset from additional SFW/NSFW sources.
-4. Reusing an existing prepared dataset.
-5. Training MobileNetV4 from an existing Spotte checkpoint.
-6. Exporting FP32 and INT8 ExecuTorch models.
-7. Evaluating validation and final test datasets.
-8. Generating threshold and source-level error reports.
+1. Creating a local Python environment.
+2. Installing and verifying training/export dependencies.
+3. Downloading ImageNet-pretrained MobileNetV4 weights.
+4. Initializing from an existing Spotte binary checkpoint.
+5. Preparing a binary SFW/NSFW dataset.
+6. Building datasets from additional labelled sources.
+7. Fine-tuning MobileNetV4.
+8. Exporting FP32 and INT8 ExecuTorch XNNPACK models.
+9. Evaluating predictions and generating threshold/error reports.
+
+The repository uses a flat layout. All training, preparation, export and evaluation scripts are located inside this repository.
 
 ---
 
-## 1. Directory structure
-
-The training run uses a self-contained run directory.
+## 1. Repository structure
 
 ```text
-spotte-v4/
+SpotteNSFTML/
+│
 ├── README.md
+├── requirements.txt
+├── requirements-lock.txt
+├── .gitignore
+│
 ├── config.sh
 ├── spotte_pipeline.py
+├── flatten_spotte_pipeline.py
+│
+├── download_mobilenetv4_imagenet.py
+├── prepare_spotte_binary_dataset.py
 ├── train_mobilenetv4_binary_v2.py
 ├── export_mobilenetv4_fp32_int8_xnnpack_v2.py
+│
 ├── run_spotte_evaluation.sh
 │
 ├── evaluation/
+│   ├── predict_one.py
 │   ├── evaluate_predict_one.py
 │   └── analyze_spotte_evaluation.py
 │
 ├── artifacts/
-│   ├── model/
-│   └── export/
 │
-├── reports/
-│   ├── validation/
-│   └── final-test/
+├── .venv/
 │
-└── logs/
+└── ...
 ```
 
-The prepared datasets and pretrained checkpoints can remain on external storage. Model artifacts and evaluation reports are stored in the run directory.
+`predict_one.py` is the shared inference helper required by `evaluate_predict_one.py`. Make sure it is present in the evaluation directory.
 
-## 2. Configure paths
+The recommended layout separates the source repository from datasets, pretrained checkpoints, trained models and reports.
 
-Create or edit `config.sh`.
+## 2. Configure project paths
+
+Set the repository path and activate the local environment.
 
 ```bash
-#!/usr/bin/env bash
+export PROJECT="$HOME/Documents/IOS_FRAMEWORKS/executorch/SpotteNSFTML"
 
-# Run directory
-RUN_DIR="$HOME/SpotteRuns/spotte-v4"
+cd "$PROJECT"
 
-# Project and training environment
-PROJECT_ROOT="$HOME/Documents/IOS_FRAMEWORKS/executorch/spotte_nsfw_executorch_pipeline"
-KIT_ROOT="$PROJECT_ROOT/spotte_mobilenetv4_training_kit"
+export PYTHON="$PROJECT/.venv/bin/python"
 
-TRAINING_PYTHON="$KIT_ROOT/.venv-training/bin/python"
+export T5_ROOT="/Volumes/Samsung_T5/SpotteDatasets"
 
-# Dataset storage
-T5_ROOT="/Volumes/Samsung_T5/SpotteDatasets"
+export RUN_ROOT="$HOME/SpotteRuns/spotte-mobilenetv4"
 
-DATASET_DIR="$T5_ROOT/ai/datasets/vision/nsfw/spotte-binary-v4"
+export DATASET_DIR="$T5_ROOT/ai/datasets/vision/nsfw/spotte-binary-v4"
 
-V4_TRAIN="$DATASET_DIR/train"
-V4_VAL="$DATASET_DIR/val"
-V4_TEST="$DATASET_DIR/test"
+export MODEL_OUTPUT_DIR="$RUN_ROOT/artifacts/model"
 
-# Initial checkpoint
-INIT_CHECKPOINT="$PROJECT_ROOT/ai/training/artifacts/spotte-mobilenetv4-binary-v3-from-v1-exp01/mobilenetv4_spotte_binary.safetensors"
+export EXPORT_OUTPUT_DIR="$RUN_ROOT/artifacts/executorch-xnnpack"
 
-INIT_METADATA="$PROJECT_ROOT/ai/training/artifacts/spotte-mobilenetv4-binary-v3-from-v1-exp01/metadata.json"
+export REPORTS_DIR="$RUN_ROOT/reports"
 
-# Run-specific outputs
-MODEL_OUTPUT_DIR="$RUN_DIR/artifacts/model"
-EXPORT_OUTPUT_DIR="$RUN_DIR/artifacts/export"
+mkdir -p \
+  "$RUN_ROOT" \
+  "$MODEL_OUTPUT_DIR" \
+  "$EXPORT_OUTPUT_DIR" \
+  "$REPORTS_DIR"
 
-REPORTS_DIR="$RUN_DIR/reports"
+source "$PROJECT/.venv/bin/activate"
 
-V4_MODEL="$MODEL_OUTPUT_DIR"
+echo "PROJECT: $PROJECT"
+echo "PYTHON: $PYTHON"
+echo "DATASET: $DATASET_DIR"
+echo "MODEL OUTPUT: $MODEL_OUTPUT_DIR"
+echo "EXPORT OUTPUT: $EXPORT_OUTPUT_DIR"
+
+"$PYTHON" --version
 ```
 
-Load the configuration:
+For a new experiment, use a unique `RUN_ROOT` so that previous checkpoints and reports remain untouched.
 
-```bash
-source "$HOME/SpotteRuns/spotte-v4/config.sh"
+## 3. Install the Python environment
 
-mkdir -p "$RUN_DIR/artifacts/model"
-mkdir -p "$RUN_DIR/artifacts/export"
-mkdir -p "$RUN_DIR/reports/validation"
-mkdir -p "$RUN_DIR/reports/final-test"
-mkdir -p "$RUN_DIR/logs"
+### Requirements
+
+The environment used for the successful smoke test was:
+
+| Package      | Version   |
+| ------------ | --------- |
+| Python       | 3.11      |
+| PyTorch      | 2.15.0    |
+| TorchVision  | 0.29.2    |
+| ExecuTorch   | 1.6.0     |
+| TorchAO      | 0.18.0    |
+| timm         | Installed |
+| safetensors  | Installed |
+| NumPy        | Installed |
+| Pillow       | Installed |
+| scikit-learn | Installed |
+
+The project also uses pandas, matplotlib and Hugging Face Hub utilities where required.
+
+### Create `requirements.txt`
+
+```text
+torch==2.15.0
+torchvision==0.29.2
+torchao==0.18.0
+executorch==1.6.0
+
+timm
+safetensors
+
+numpy
+Pillow
+scikit-learn
+pandas
+matplotlib
+huggingface_hub
 ```
 
-Check the configuration:
+### Fresh installation
+
+Run from the repository root:
 
 ```bash
-echo "RUN_DIR:          $RUN_DIR"
-echo "DATASET_DIR:      $DATASET_DIR"
-echo "TRAINING_PYTHON:  $TRAINING_PYTHON"
-echo "INIT_CHECKPOINT:  $INIT_CHECKPOINT"
-echo "MODEL_OUTPUT_DIR: $MODEL_OUTPUT_DIR"
-echo "EXPORT_OUTPUT_DIR:$EXPORT_OUTPUT_DIR"
+cd "$PROJECT"
 
-"$TRAINING_PYTHON" --version
+python3.11 -m venv .venv
+
+source .venv/bin/activate
+
+python -m pip install --upgrade pip setuptools wheel
+
+python -m pip install \
+  --index-url https://download.pytorch.org/whl/cpu \
+  --extra-index-url https://pypi.org/simple \
+  -r requirements.txt
 ```
 
-## 3. Initial environment setup
-
-Create the Python environment using the project's existing setup script.
+Check dependency consistency:
 
 ```bash
-bash "$KIT_ROOT/v2/setup_and_download_v2.sh"
+python -m pip check
 ```
 
-Verify the required packages:
+Save the exact installed environment:
 
 ```bash
-"$TRAINING_PYTHON" - <<'PY'
+python -m pip freeze > requirements-lock.txt
+```
+
+To recreate an environment from the lock file later:
+
+```bash
+python3.11 -m venv .venv
+
+source .venv/bin/activate
+
+python -m pip install --upgrade pip
+
+python -m pip install \
+  --index-url https://download.pytorch.org/whl/cpu \
+  --extra-index-url https://pypi.org/simple \
+  -r requirements-lock.txt
+```
+
+### Verify installation
+
+```bash
+python - <<'PY'
+import importlib.metadata as metadata
+
 import torch
 import torchvision
-import executorch
 import torchao
+import timm
+import safetensors
+import numpy
 import PIL
+import sklearn
 
 print("PyTorch:", torch.__version__)
 print("TorchVision:", torchvision.__version__)
-print("ExecuTorch:", executorch.__version__)
 print("TorchAO:", torchao.__version__)
+print("ExecuTorch:", metadata.version("executorch"))
+print("timm:", timm.__version__)
+print("NumPy:", numpy.__version__)
 print("Pillow:", PIL.__version__)
+print("scikit-learn:", sklearn.__version__)
+print("MPS available:", torch.backends.mps.is_available())
+
+from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
+
+print("XNNPACK import: OK")
+
+from torchao.quantization.pt2e import move_exported_model_to_eval
+
+print("TorchAO PT2E import: OK")
+
+print("\nSPOTTE ENVIRONMENT VERIFIED")
 PY
 ```
 
-Verify the pipeline files:
+Note: obtain the ExecuTorch version using `importlib.metadata.version("executorch")`. Do not rely on `executorch.__version__`.
 
-```bash
-ls -lh "$RUN_DIR"
-ls -lh "$RUN_DIR/evaluation"
-```
+## 4. Download the pretrained MobileNetV4 model
 
-## 4. Initial dataset preparation
-
-For the first run, prepare the base binary dataset.
-
-The expected dataset structure is:
+The repository includes:
 
 ```text
-spotte-binary-v4/
+download_mobilenetv4_imagenet.py
+```
+
+This is the downloader for the ImageNet initialization path.
+
+Before downloading, inspect the actual script arguments:
+
+```bash
+"$PYTHON" "$PROJECT/download_mobilenetv4_imagenet.py" --help
+```
+
+Use the arguments reported by this script to select the download destination. Do not assume the downloader's output filenames or command-line options.
+
+Keep downloaded files outside the Git repository:
+
+```bash
+mkdir -p "$RUN_ROOT/pretrained/imagenet"
+```
+
+After downloading, define the actual output paths:
+
+```bash
+export IMAGENET_WEIGHTS="$RUN_ROOT/pretrained/imagenet/<weights-file>.safetensors"
+
+export IMAGENET_METADATA="$RUN_ROOT/pretrained/imagenet/<metadata-file>.json"
+```
+
+Verify:
+
+```bash
+test -f "$IMAGENET_WEIGHTS" || exit 1
+test -f "$IMAGENET_METADATA" || exit 1
+```
+
+The ImageNet initialization mode requires an ImageNet-1K checkpoint and matching metadata declaring 1,000 source classes.
+
+### Alternative: initialize from an existing Spotte checkpoint
+
+For an existing trained Spotte model, downloading ImageNet weights is unnecessary.
+
+Example:
+
+```bash
+export INIT_CHECKPOINT="/path/to/mobilenetv4_spotte_binary.safetensors"
+
+export INIT_METADATA="/path/to/metadata.json"
+
+test -f "$INIT_CHECKPOINT" || exit 1
+test -f "$INIT_METADATA" || exit 1
+```
+
+The initialization mode is:
+
+```text
+--init-from spotte-v1
+```
+
+The trainer verifies the architecture, two-class mapping and input contract before loading the checkpoint.
+
+**Important:** The successful December 25, 2026 smoke test used this existing Spotte initialization path. It did not download ImageNet weights.
+
+## 5. Prepare the binary dataset
+
+The model uses two classes:
+
+```text
+nsfw
+sfw
+```
+
+The expected prepared dataset layout is:
+
+```text
+spotte-binary/
+│
 ├── train/
 │   ├── nsfw/
 │   └── sfw/
+│
 ├── calibration/
 │   ├── nsfw/
 │   └── sfw/
+│
 ├── val/
 │   ├── nsfw/
 │   └── sfw/
+│
 └── test/
     ├── nsfw/
     └── sfw/
 ```
 
-If preparing from source datasets, use the dataset preparation script:
+The calibration split is reserved for post-training static INT8 quantization.
+
+The validation split is used for model selection and threshold analysis.
+
+The final test split must remain separate until the model and threshold are selected.
+
+### Prepare a dataset using the preparation script
+
+Inspect the available arguments:
 
 ```bash
-"$TRAINING_PYTHON" "$RUN_DIR/prepare_spotte_binary_dataset.py" --help
+"$PYTHON" "$PROJECT/prepare_spotte_binary_dataset.py" --help
 ```
 
-Use the arguments documented by that script for your source dataset paths, class mapping, output directory and split configuration.
+The preparation script uses its configured source dataset layout. Review its source directories and label mapping before running it.
 
-Do not overwrite an existing prepared dataset or change the final test split after it has been designated as the held-out evaluation set.
+For the DeepGHS-style dataset used in the smoke test, the source folders were:
 
-## 5. Build a dataset from additional sources
+```text
+public-deepghs/
+└── extracted/
+    └── nsfw_dataset_v1/
+        ├── neutral/
+        ├── porn/
+        └── hentai/
+```
 
-The reusable pipeline can combine an existing prepared base dataset with new SFW and NSFW source directories.
+Only use appropriately labelled source images for real training.
+
+### Example preparation command
+
+The following reproduces the working preparation invocation from the smoke-test setup. It assumes the expected source directories have already been populated.
+
+```bash
+export PREP_ROOT="$RUN_ROOT/preparation"
+
+export SOURCE_ROOT="$PREP_ROOT/ai/datasets/vision/nsfw/public-deepghs/extracted/nsfw_dataset_v1"
+
+export PREP_DATASET="$PREP_ROOT/ai/datasets/vision/nsfw/spotte-binary-v1"
+
+mkdir -p \
+  "$SOURCE_ROOT/neutral" \
+  "$SOURCE_ROOT/porn" \
+  "$SOURCE_ROOT/hentai" \
+  "$PREP_ROOT/workdir"
+
+(
+  cd "$PREP_ROOT/workdir"
+
+  "$PYTHON" "$PROJECT/prepare_spotte_binary_dataset.py" \
+    --seed 20261225 \
+    --calibration 0.20 \
+    --val 0.10 \
+    --test 0.10
+)
+```
+
+The command uses the preparation script's configured directory layout. Check its source and `--help` before adapting it to a different dataset location.
+
+Verify the resulting dataset:
+
+```bash
+for SPLIT in train calibration val test; do
+  echo "========== $SPLIT =========="
+
+  for CLASS in nsfw sfw; do
+    COUNT=$(find "$PREP_DATASET/$SPLIT/$CLASS" -type f | wc -l)
+    echo "$CLASS: $COUNT"
+  done
+done
+```
+
+### Dataset integrity
+
+Before training:
+
+- Confirm labels are correct.
+- Remove corrupt images.
+- Check SHA-256 duplicates.
+- Avoid leakage across train, calibration, validation and test.
+- Keep covered swimwear and bikinis in the SFW category where they satisfy Spotte's content policy.
+- Keep prohibited nudity and explicit exposure in NSFW.
+- Do not use arbitrary labels to claim model performance.
+
+## 6. Build a dataset from additional sources
+
+The pipeline can reuse a prepared base dataset and add new SFW/NSFW sources.
+
+Inspect its command-line options:
+
+```bash
+"$PYTHON" "$PROJECT/spotte_pipeline.py" build --help
+```
 
 Example:
 
 ```bash
-"$TRAINING_PYTHON" "$RUN_DIR/spotte_pipeline.py" build \
+"$PYTHON" "$PROJECT/spotte_pipeline.py" build \
   --base-dataset "$T5_ROOT/ai/datasets/vision/nsfw/spotte-binary-v3" \
-  --nsfw "civitai_nsfw=$T5_ROOT/huggingface-datasets/spotte-v4/candidates/civitai_nsfw/images" \
-  --nsfw "nsfw1024=$T5_ROOT/huggingface-datasets/spotte-v4/candidates/nsfw1024/images" \
-  --sfw "fashion_controlnet=$T5_ROOT/huggingface-datasets/spotte-v4/candidates/fashion_controlnet/images" \
-  --sfw "imnet1k_bikini_two_piece=$T5_ROOT/huggingface-datasets/spotte-bikini-v1/candidates/imnet1k_bikini_two_piece/images" \
+  --nsfw "civitai_nsfw=/path/to/civitai_nsfw/images" \
+  --nsfw "nsfw1024=/path/to/nsfw1024/images" \
+  --sfw "fashion_controlnet=/path/to/fashion_controlnet/images" \
+  --sfw "imnet1k_bikini_two_piece=/path/to/bikini_images" \
   --output "$DATASET_DIR" \
+  --seed 20261225 \
   --dry-run
 ```
 
-The dry run validates and scans the supplied sources, reports invalid images, exact duplicates and proposed split counts. It does not copy the images or create the completed output dataset.
+Review the dry-run output before building.
 
-After reviewing the preflight output, repeat the command without `--dry-run` to build the dataset.
-
-The pipeline preserves the base dataset and adds new images using deterministic splits and SHA-256 duplicate detection.
-
-## 6. Train and export the model
-
-For a subsequent training run, reuse the prepared dataset:
+Then repeat without `--dry-run`:
 
 ```bash
-"$TRAINING_PYTHON" "$RUN_DIR/spotte_pipeline.py" build \
+"$PYTHON" "$PROJECT/spotte_pipeline.py" build \
+  --base-dataset "$T5_ROOT/ai/datasets/vision/nsfw/spotte-binary-v3" \
+  --nsfw "civitai_nsfw=/path/to/civitai_nsfw/images" \
+  --nsfw "nsfw1024=/path/to/nsfw1024/images" \
+  --sfw "fashion_controlnet=/path/to/fashion_controlnet/images" \
+  --sfw "imnet1k_bikini_two_piece=/path/to/bikini_images" \
+  --output "$DATASET_DIR" \
+  --seed 20261225
+```
+
+The pipeline supports deterministic source splitting, duplicate detection and prepared dataset reuse.
+
+Do not overwrite an existing dataset without first preserving its original version.
+
+## 7. Train and export MobileNetV4
+
+The training and export process is controlled by:
+
+```text
+spotte_pipeline.py
+```
+
+It calls:
+
+```text
+train_mobilenetv4_binary_v2.py
+export_mobilenetv4_fp32_int8_xnnpack_v2.py
+```
+
+Check the current supported arguments:
+
+```bash
+"$PYTHON" "$PROJECT/spotte_pipeline.py" build --help
+```
+
+### Option A: Initialize from an existing Spotte checkpoint
+
+```bash
+export INIT_MODE="spotte-v1"
+```
+
+Run:
+
+```bash
+"$PYTHON" "$PROJECT/spotte_pipeline.py" build \
   --output "$DATASET_DIR" \
   --reuse-existing \
   --train \
   --export \
-  --run-id v4-from-v3-20261223 \
+  --run-id spotte-mobilenetv4-experiment-01 \
   --init-from spotte-v1 \
   --init-checkpoint "$INIT_CHECKPOINT" \
   --init-metadata "$INIT_METADATA" \
@@ -218,218 +492,369 @@ For a subsequent training run, reuse the prepared dataset:
   --finetune-epochs 15 \
   --device auto \
   --workers 0 \
-  --seed 20261221 \
+  --seed 20261225 \
   --calibration-per-class 256 \
   --runtime-check-images 64
 ```
 
-**Note:** The flat-layout pipeline must support the explicit checkpoint and output-directory arguments used above. Confirm with:
+### Option B: Initialize from ImageNet
+
+After downloading the ImageNet weights and metadata:
 
 ```bash
-"$TRAINING_PYTHON" "$RUN_DIR/spotte_pipeline.py" build --help
+"$PYTHON" "$PROJECT/spotte_pipeline.py" build \
+  --output "$DATASET_DIR" \
+  --reuse-existing \
+  --train \
+  --export \
+  --run-id spotte-mobilenetv4-imagenet-experiment-01 \
+  --init-from imagenet \
+  --imagenet-weights "$IMAGENET_WEIGHTS" \
+  --imagenet-metadata "$IMAGENET_METADATA" \
+  --model-output-dir "$MODEL_OUTPUT_DIR" \
+  --export-output-dir "$EXPORT_OUTPUT_DIR" \
+  --batch-size 8 \
+  --head-epochs 5 \
+  --finetune-epochs 15 \
+  --device auto \
+  --workers 0 \
+  --seed 20261225 \
+  --calibration-per-class 256 \
+  --runtime-check-images 64
 ```
 
-The training stage produces:
+The training script uses:
 
 ```text
-artifacts/model/
-├── mobilenetv4_spotte_binary.safetensors
-└── metadata.json
+Architecture: mobilenetv4_conv_small.e2400_r224_in1k
+Classifier: Linear(1280, 2)
+
+Class order:
+0 = nsfw
+1 = sfw
 ```
 
-The export stage produces:
+The actual training duration, learning rates, batch size and calibration sample counts should be selected based on dataset size and hardware.
+
+### Output structure
 
 ```text
-artifacts/export/
-├── spotte_mobilenetv4_binary_fp32_xnnpack.pte
-├── spotte_mobilenetv4_binary_int8_xnnpack.pte
-└── quantization_export_report.json
+artifacts/
+├── model/
+│   ├── mobilenetv4_spotte_binary.safetensors
+│   ├── metadata.json
+│   └── training_history.json
+│
+└── executorch-xnnpack/
+    ├── spotte_mobilenetv4_binary_fp32_xnnpack.pte
+    ├── spotte_mobilenetv4_binary_int8_xnnpack.pte
+    └── quantization_export_report.json
 ```
 
-The exporter also performs runtime parity checks against the PyTorch model.
+Use separate model and export directories for every candidate run.
 
-## 7. Validation evaluation
+## 8. Export and runtime parity
 
-Run validation evaluation after training and export.
+The exporter produces two models:
+
+| Export       | Description                    |
+| ------------ | ------------------------------ |
+| FP32 XNNPACK | Floating-point reference model |
+| INT8 XNNPACK | Static PT2E quantized model    |
+
+The input contract is:
+
+```text
+Shape:       1 x 3 x 224 x 224
+Dtype:       float32
+Layout:      NCHW
+Color:       RGB
+Range:       0.0 to 1.0
+Resize:      224 x 224 bilinear
+Normalize:   Embedded inside the model wrapper
+```
+
+ImageNet normalization:
+
+```text
+Mean = [0.485, 0.456, 0.406]
+Std  = [0.229, 0.224, 0.225]
+```
+
+The exporter performs calibration using the dedicated calibration split and checks actual ExecuTorch PTE runtime outputs.
+
+Review:
 
 ```bash
-bash "$RUN_DIR/run_spotte_evaluation.sh" \
-  --run-id v4-from-v3-validation-20261223 \
-  --data-root "$V4_VAL" \
-  --checkpoint-dir "$V4_MODEL" \
+cat "$EXPORT_OUTPUT_DIR/quantization_export_report.json"
+```
+
+Do not treat PyTorch-to-PTE parity as proof of real-world classification accuracy.
+
+## 9. Evaluation setup
+
+The evaluation scripts are:
+
+```text
+evaluation/
+├── predict_one.py
+├── evaluate_predict_one.py
+└── analyze_spotte_evaluation.py
+```
+
+`predict_one.py` contains the shared model-loading and image-inference implementation.
+
+The evaluator imports:
+
+```python
+from predict_one import (
+    choose_device,
+    get_default_checkpoint_dir,
+    load_model,
+    find_images,
+    predict,
+)
+```
+
+Verify that all three files exist:
+
+```bash
+ls -lh "$PROJECT/evaluation/"
+```
+
+Check Python syntax:
+
+```bash
+"$PYTHON" -m py_compile \
+  "$PROJECT/evaluation/predict_one.py" \
+  "$PROJECT/evaluation/evaluate_predict_one.py" \
+  "$PROJECT/evaluation/analyze_spotte_evaluation.py"
+```
+
+The helper must reproduce the trainer's architecture, RGB preprocessing, 224 x 224 resizing, normalization and class ordering.
+
+## 10. Validation evaluation
+
+Evaluate validation images after training.
+
+```bash
+export VAL_DIR="$DATASET_DIR/val"
+
+export VAL_REPORTS="$REPORTS_DIR/validation"
+
+mkdir -p "$VAL_REPORTS"
+
+set -e
+
+PYTHONPATH="$PROJECT/evaluation${PYTHONPATH:+:$PYTHONPATH}" \
+"$PYTHON" "$PROJECT/evaluation/evaluate_predict_one.py" \
+  --data-root "$VAL_DIR" \
+  --checkpoint-dir "$MODEL_OUTPUT_DIR" \
+  --threshold 0.50 \
+  --device auto \
+  --output-dir "$VAL_REPORTS" \
+  --max-errors 30
+```
+
+Verify predictions were generated:
+
+```bash
+test -s "$VAL_REPORTS/predictions.csv"
+test -s "$VAL_REPORTS/summary.json"
+```
+
+Run analysis:
+
+```bash
+"$PYTHON" "$PROJECT/evaluation/analyze_spotte_evaluation.py" \
+  --predictions "$VAL_REPORTS/predictions.csv" \
+  --output-dir "$VAL_REPORTS/analysis" \
   --threshold 0.50 \
   --thresholds 0.30,0.35,0.40,0.45,0.50,0.55,0.60 \
-  --device auto \
-  --max-errors 30 \
-  --source-depth 1
+  --source-depth 1 \
+  --base-source-name base_v4_root
 ```
-
-The evaluator runs PyTorch inference on the validation images and generates predictions.
-
-The analyzer calculates:
-
-- Accuracy.
-- NSFW recall.
-- SFW recall.
-- Precision.
-- NSFW missed images.
-- SFW false positives.
-- Threshold trade-offs.
-- Source-level error breakdowns.
-
-Reports are saved under:
-
-```text
-reports/validation/
-```
-
-## 8. Inspect validation results
 
 Inspect:
 
 ```bash
-cat "$REPORTS_DIR/validation/analysis/analysis_report.txt"
+cat "$VAL_REPORTS/analysis/analysis_report.txt"
+
+column -s, -t "$VAL_REPORTS/analysis/threshold_sweep.csv" | less -S
+
+column -s, -t "$VAL_REPORTS/analysis/source_error_breakdown.csv" | less -S
+
+column -s, -t "$VAL_REPORTS/analysis/misclassified_at_threshold.csv" | less -S
 ```
 
-Inspect the threshold sweep:
+Review false positives and false negatives before choosing the operating threshold.
 
-```bash
-column -s, -t "$REPORTS_DIR/validation/analysis/threshold_sweep.csv" | less -S
-```
+## 11. Final test evaluation
 
-Inspect source-level errors:
+Only run final testing after:
 
-```bash
-column -s, -t "$REPORTS_DIR/validation/analysis/source_error_breakdown.csv" | less -S
-```
-
-Inspect misclassified images:
-
-```bash
-column -s, -t "$REPORTS_DIR/validation/analysis/misclassified_at_threshold.csv" | less -S
-```
-
-Choose the operating threshold based on the intended moderation policy and inspected errors. Do not select a threshold from accuracy alone.
-
-## 9. Final test evaluation
-
-Only run the final test after:
-
-1. Candidate model selection is complete.
-2. The operating threshold is selected.
-3. Validation errors have been inspected.
-4. The model checkpoint and preprocessing configuration are frozen.
+1. Candidate selection is complete.
+2. Validation errors have been reviewed.
+3. The operating threshold has been selected.
+4. The checkpoint and preprocessing configuration are frozen.
 
 Run:
 
 ```bash
-bash "$RUN_DIR/run_spotte_evaluation.sh" \
-  --run-id v4-from-v3-final-test \
-  --data-root "$V4_TEST" \
-  --checkpoint-dir "$V4_MODEL" \
-  --threshold 0.50 \
-  --thresholds 0.50 \
-  --device auto \
-  --max-errors 30 \
-  --source-depth 1 \
-  --confirm-test
-```
+export TEST_DIR="$DATASET_DIR/test"
 
-The test split is held out for final reporting. Do not repeatedly adjust the model or threshold against the same test results and continue calling that set an untouched final test.
+export TEST_REPORTS="$REPORTS_DIR/final-test"
 
-Final reports are saved under:
+mkdir -p "$TEST_REPORTS"
 
-```text
-reports/final-test/
-```
+set -e
 
-## 10. Direct Python evaluation commands
-
-The shell runner above invokes these two Python scripts.
-
-To run the prediction evaluator directly:
-
-```bash
-"$TRAINING_PYTHON" "$RUN_DIR/evaluation/evaluate_predict_one.py" \
-  --data-root "$V4_VAL" \
-  --checkpoint-dir "$V4_MODEL" \
+PYTHONPATH="$PROJECT/evaluation${PYTHONPATH:+:$PYTHONPATH}" \
+"$PYTHON" "$PROJECT/evaluation/evaluate_predict_one.py" \
+  --data-root "$TEST_DIR" \
+  --checkpoint-dir "$MODEL_OUTPUT_DIR" \
   --threshold 0.50 \
   --device auto \
-  --output-dir "$REPORTS_DIR/validation" \
+  --output-dir "$TEST_REPORTS" \
   --max-errors 30
 ```
 
-Then run the analysis script:
+Analyze:
 
 ```bash
-"$TRAINING_PYTHON" "$RUN_DIR/evaluation/analyze_spotte_evaluation.py" \
-  --predictions "$REPORTS_DIR/validation/predictions.csv" \
-  --output-dir "$REPORTS_DIR/validation/analysis" \
+"$PYTHON" "$PROJECT/evaluation/analyze_spotte_evaluation.py" \
+  --predictions "$TEST_REPORTS/predictions.csv" \
+  --output-dir "$TEST_REPORTS/analysis" \
   --threshold 0.50 \
-  --thresholds 0.30,0.35,0.40,0.45,0.50,0.55,0.60 \
+  --thresholds 0.50 \
   --source-depth 1 \
-  --base-source-name base_v2_root
+  --base-source-name base_v4_root
 ```
 
-Use the shell runner for normal operation. Direct Python execution is useful for debugging individual stages.
+The final test split must not become another threshold-tuning set.
 
-## 11. Output summary
+## 12. Evaluation output
 
 ```text
-spotte-v4/
-├── artifacts/
-│   ├── model/
-│   │   ├── mobilenetv4_spotte_binary.safetensors
-│   │   └── metadata.json
-│   └── export/
-│       ├── spotte_mobilenetv4_binary_fp32_xnnpack.pte
-│       ├── spotte_mobilenetv4_binary_int8_xnnpack.pte
-│       └── quantization_export_report.json
+reports/
+├── validation/
+│   ├── predictions.csv
+│   ├── misclassified.csv
+│   ├── summary.json
+│   └── analysis/
+│       ├── threshold_sweep.csv
+│       ├── source_breakdown.csv
+│       ├── source_error_breakdown.csv
+│       ├── misclassified_at_threshold.csv
+│       ├── analysis_summary.json
+│       └── analysis_report.txt
 │
-├── reports/
-│   ├── validation/
-│   │   ├── predictions.csv
-│   │   ├── misclassified.csv
-│   │   ├── summary.json
-│   │   └── analysis/
-│   └── final-test/
-│       ├── predictions.csv
-│       ├── misclassified.csv
-│       ├── summary.json
-│       └── analysis/
-│
-└── logs/
+└── final-test/
+    ├── predictions.csv
+    ├── misclassified.csv
+    ├── summary.json
+    └── analysis/
 ```
 
-## 12. Important evaluation and deployment rules
+The evaluation summary contains:
 
-- Keep the final test split separate from training and threshold selection.
-- Preserve the exact training and preprocessing configuration with each model.
-- Evaluate both SFW swimwear acceptance and NSFW detection.
-- Inspect false positives and false negatives, not just aggregate accuracy.
-- Evaluate the exported INT8 ExecuTorch model on-device before deployment.
-- Use the same image resize, normalization, tensor layout, output interpretation and threshold in Android and iOS.
-- Keep the selected model checkpoint, metadata, export report and evaluation reports together for reproducibility.
+- Accuracy.
+- NSFW recall.
+- SFW recall.
+- NSFW precision.
+- NSFW false negatives.
+- SFW false positives.
+- Confusion counts.
+- Per-image prediction scores.
 
-**A model is not production-ready based on PyTorch validation accuracy alone.** The exported mobile runtime, moderation thresholds, backend decision logic and real-world image behavior must also be verified.
+## 13. Reproducible smoke test
 
-## Evaluation Results — V4
+A small smoke test verifies the complete workflow without running a production training job.
 
-### Final Test Evaluation
+The December 25, 2026 smoke test used 200 FiftyOne images with intentionally arbitrary labels.
 
-The Spotte MobileNetV4 binary classifier was evaluated on 5,310 images using an NSFW classification threshold of 0.50.
+```text
+train:       nsfw=60 sfw=60
+calibration: nsfw=20 sfw=20
+val:         nsfw=10 sfw=10
+test:        nsfw=10 sfw=10
+```
 
-| Metric               |     Result |
-| -------------------- | ---------: |
-| Accuracy             | **98.23%** |
-| NSFW Recall          | **98.58%** |
-| SFW Recall           | **97.72%** |
-| NSFW Precision       | **98.45%** |
-| Total Images         |  **5,310** |
-| NSFW False Negatives |     **45** |
-| SFW False Positives  |     **49** |
+Training command:
 
-### Dataset Source Breakdown
+```bash
+"$PYTHON" "$PROJECT/spotte_pipeline.py" build \
+  --output "$SMOKE_DATASET" \
+  --reuse-existing \
+  --train \
+  --export \
+  --run-id fiftyone-smoke-20261225 \
+  --init-from spotte-v1 \
+  --init-checkpoint "$INIT_CHECKPOINT" \
+  --init-metadata "$INIT_METADATA" \
+  --model-output-dir "$SMOKE_ROOT/model" \
+  --export-output-dir "$SMOKE_ROOT/executorch-xnnpack" \
+  --batch-size 8 \
+  --head-epochs 0 \
+  --finetune-epochs 1 \
+  --device auto \
+  --workers 0 \
+  --calibration-per-class 20 \
+  --runtime-check-images 8 \
+  --seed 20261225
+```
+
+### Observed smoke-test outputs
+
+Training:
+
+| Metric              |   Result |
+| ------------------- | -------: |
+| Best epoch          |        1 |
+| Training loss       |   2.2482 |
+| Training accuracy   |   49.17% |
+| Validation loss     | 1.245161 |
+| Validation accuracy |   55.00% |
+
+Export:
+
+| Artifact               |     Size |
+| ---------------------- | -------: |
+| FP32 XNNPACK PTE       | 9.51 MiB |
+| INT8 XNNPACK PTE       | 2.56 MiB |
+| INT8 / FP32 size ratio |    26.9% |
+
+Runtime parity:
+
+| Metric                 |       FP32 |    INT8 |
+| ---------------------- | ---------: | ------: |
+| Images checked         |          8 |       8 |
+| Mean absolute error    | 0.00000597 | 0.25363 |
+| Maximum absolute error | 0.00001836 | 0.57972 |
+| Mean cosine similarity | 0.99999996 | 0.97122 |
+| Top-1 agreement        |       100% |    100% |
+
+These results confirm that the training and export workflow executed and that both PTE models ran.
+
+**The smoke-test labels were arbitrary. The reported training and validation metrics are not meaningful NSFW classification results.** The final test evaluation is a separate step and must not be described as passed until its report exists.
+
+## 14. Historical V4 evaluation results
+
+The following results are retained from a previous V4 evaluation run. They are historical results, not measurements from the December 25 smoke test.
+
+### Final test
+
+| Metric               | Result |
+| -------------------- | -----: |
+| Total images         |  5,310 |
+| Accuracy             | 98.23% |
+| NSFW recall          | 98.58% |
+| SFW recall           | 97.72% |
+| NSFW precision       | 98.45% |
+| NSFW false negatives |     45 |
+| SFW false positives  |     49 |
+
+### Dataset source breakdown
 
 | Dataset                  | Images | Accuracy |
 | ------------------------ | -----: | -------: |
@@ -440,13 +865,11 @@ The Spotte MobileNetV4 binary classifier was evaluated on 5,310 images using an 
 | nsfw1024                 |    431 |   98.61% |
 | imnet1k_bikini_two_piece |    136 |   89.71% |
 
-The most significant SFW classification issue was found in `imnet1k_bikini_two_piece`, where 14 SFW images were incorrectly classified as NSFW. This dataset requires further review to improve covered swimwear and bikini classification.
+The most significant reported SFW issue was in `imnet1k_bikini_two_piece`, where 14 images were classified as NSFW.
 
-### Threshold Analysis
+### Historical threshold analysis
 
-The validation set was evaluated at thresholds from 0.30 to 0.60.
-
-| Threshold | Accuracy | NSFW Recall | SFW Recall |
+| Threshold | Accuracy | NSFW recall | SFW recall |
 | --------: | -------: | ----------: | ---------: |
 |      0.30 |   98.13% |      98.98% |     96.88% |
 |      0.35 |   98.17% |      98.86% |     97.16% |
@@ -456,58 +879,151 @@ The validation set was evaluated at thresholds from 0.30 to 0.60.
 |      0.55 |   98.25% |      98.51% |     97.86% |
 |      0.60 |   98.23% |      98.41% |     97.95% |
 
-A threshold of 0.50 is retained as the current baseline. Threshold selection must balance NSFW detection against the rejection of legitimate SFW content.
+Threshold 0.50 remains the historical baseline, subject to fresh validation and policy-specific review.
 
-### Training and Export
+### Historical export and parity
 
-- Initialisation: V3 Spotte classifier checkpoint.
-- Best epoch: 8.
-- Best validation loss: 0.048786.
-- FP32 ExecuTorch export: approximately 9.51 MiB.
-- INT8 XNNPACK export: approximately 2.56 MiB.
+| Metric                 |   Result |
+| ---------------------- | -------: |
+| FP32 PTE               | 9.51 MiB |
+| INT8 PTE               | 2.56 MiB |
+| FP32 top-1 agreement   |     100% |
+| INT8 top-1 agreement   |     100% |
+| INT8 cosine similarity | 0.976856 |
 
-### Runtime Parity
+These parity results do not constitute a full INT8 test-set evaluation.
 
-Runtime parity was checked against the FP32 reference using 64 images.
+## 15. Deployment requirements
 
-| Runtime | Top-1 Agreement | Cosine Similarity |
-| ------- | --------------: | ----------------: |
-| FP32    |            100% |        0.99999999 |
-| INT8    |            100% |          0.976856 |
+Before using a candidate in Spotte:
 
-These are runtime parity results, not a full test-set evaluation of the exported INT8 model.
+- Verify SFW swimwear and bikini acceptance.
+- Verify prohibited nudity detection.
+- Inspect false negatives and false positives.
+- Evaluate the chosen threshold using genuine held-out data.
+- Run FP32 and INT8 models on real iOS and Android devices.
+- Check identical resize and RGB preprocessing.
+- Check input tensor layout and data range.
+- Check output-logit ordering.
+- Check probability interpretation and threshold behavior.
+- Test backend moderation behavior and failure handling.
 
-### Evaluation Reports
+The model is not production-ready solely because PyTorch validation accuracy is high or PTE runtime parity succeeds.
 
-The evaluation pipeline generates:
-
-- `predictions.csv`
-- `misclassified.csv`
-- `summary.json`
-- `threshold_sweep.csv`
-- `source_breakdown.csv`
-- `source_error_breakdown.csv`
-- `misclassified_at_threshold.csv`
-- `analysis_summary.json`
-- `analysis_report.txt`
-
-### Visual Evaluation
-
-Visual examples and diagnostic plots should be added under:
+The current product policy is binary:
 
 ```text
-docs/
-└── evaluation/
-    ├── confusion-matrix.png
-    ├── threshold-analysis.png
-    ├── sfw-examples.png
-    └── classification-errors.png
+SFW:
+Covered clothing, ordinary swimwear and covered bikinis.
+
+NSFW:
+Prohibited nudity and exposed anatomy under Spotte's moderation policy.
 ```
 
-Only use appropriately licensed, non-sensitive images in the public repository.
+## 16. Git and artifact management
 
-### Evaluation Notes
+Keep generated environments, private datasets, checkpoints and exported models out of the source repository unless they are intentionally being published.
 
-The final test report was rerun on the same held-out test set. This does not represent a second independent test set.
+Useful `.gitignore` entries:
 
-The current results are promising, but full INT8 evaluation on the target mobile runtime, additional swimwear false-positive analysis, and production monitoring remain necessary before treating this model as fully production-validated.
+```gitignore
+.venv/
+__pycache__/
+*.py[cod]
+
+artifacts/
+reports/
+logs/
+
+*.pte
+*.safetensors
+
+.env
+.env.*
+```
+
+Check before committing:
+
+```bash
+git status --short
+
+git ls-files | grep -Ei \
+'(\.safetensors$|\.pte$|\.env$|secret|credential|token|\.pem$|\.key$)'
+```
+
+Commit source code and documentation:
+
+```bash
+git add README.md requirements.txt requirements-lock.txt \
+  *.py evaluation/*.py config.sh
+
+git commit -m "Document self-contained MobileNetV4 training and evaluation"
+
+git push origin main
+```
+
+Only publish model artifacts to Hugging Face or another model registry after reviewing their metadata, licensing and intended visibility.
+
+---
+
+## 17. Quick-start command summary
+
+For a new environment:
+
+```bash
+cd "$HOME/Documents/IOS_FRAMEWORKS/executorch/SpotteNSFTML"
+
+python3.11 -m venv .venv
+
+source .venv/bin/activate
+
+python -m pip install --upgrade pip setuptools wheel
+
+python -m pip install \
+  --index-url https://download.pytorch.org/whl/cpu \
+  --extra-index-url https://pypi.org/simple \
+  -r requirements.txt
+
+python -m pip check
+```
+
+For an existing prepared dataset and Spotte checkpoint:
+
+```bash
+export PROJECT="$HOME/Documents/IOS_FRAMEWORKS/executorch/SpotteNSFTML"
+
+export PYTHON="$PROJECT/.venv/bin/python"
+
+export DATASET_DIR="/path/to/prepared/spotte-binary"
+
+export INIT_CHECKPOINT="/path/to/mobilenetv4_spotte_binary.safetensors"
+
+export INIT_METADATA="/path/to/metadata.json"
+
+export RUN_ROOT="$HOME/SpotteRuns/spotte-new-experiment"
+
+mkdir -p "$RUN_ROOT/model" "$RUN_ROOT/executorch-xnnpack"
+
+"$PYTHON" "$PROJECT/spotte_pipeline.py" build \
+  --output "$DATASET_DIR" \
+  --reuse-existing \
+  --train \
+  --export \
+  --run-id spotte-experiment-01 \
+  --init-from spotte-v1 \
+  --init-checkpoint "$INIT_CHECKPOINT" \
+  --init-metadata "$INIT_METADATA" \
+  --model-output-dir "$RUN_ROOT/model" \
+  --export-output-dir "$RUN_ROOT/executorch-xnnpack" \
+  --batch-size 8 \
+  --head-epochs 0 \
+  --finetune-epochs 15 \
+  --device auto \
+  --workers 0 \
+  --calibration-per-class 256 \
+  --runtime-check-images 64 \
+  --seed 20261225
+
+```
+
+For evaluation, run the validation commands in Section 10 first, inspect the reports, and only then run the final-test commands in Section 11.
